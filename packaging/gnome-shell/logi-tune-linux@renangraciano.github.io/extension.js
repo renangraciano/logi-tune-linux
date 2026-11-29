@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// logi-tune-linux GNOME Shell extension.
+//
+// Why this exists: per-application profiles need to know which window is in
+// front. X11 publishes that to every client (_NET_ACTIVE_WINDOW); Wayland
+// deliberately does not, and GNOME closed its own D-Bus routes to it
+// (Shell.Eval, Introspect) to ordinary clients in GNOME 41. Only code running
+// inside the shell can see the focused window, so this extension hands it to
+// the daemon.
+//
+// What crosses the bus: the focused window's WM_CLASS, its instance and its
+// title — the same three things any X11 client can read about any window. The
+// daemon needs the title only for profiles that match on it; it never logs it.
+//
+// The other direction: the daemon is the one that decides which profile
+// applies, so it tells us (ShowProfile) and we show that profile in the top
+// bar while it overrides the defaults. The indicator follows the daemon's
+// connection: when the daemon exits, its bus name vanishes and the indicator
+// goes with it, instead of claiming a profile nothing applies any more.
+//
+// Interface (session bus):
+//   name    io.github.renangraciano.LogiTuneLinux.Shell
+//   path    /io/github/renangraciano/LogiTuneLinux/Focus
+//   GetFocus() -> (wm_class, wm_class_instance, title)
+//   signal FocusChanged(wm_class, wm_class_instance, title)
+//   ShowProfile(name)  — empty name: the default profile, show nothing
+//   SetDevice(name)    — the mouse's name, the tooltip's first line
+//   ShowChanges(lines) — what the profile changes from the default, already
+//                        translated by the daemon, one entry per line
+//   property Version (u) — bumped when the interface changes
+// Empty strings mean no window has focus (the overview, an empty workspace).
+
+import Gio from 'gi://Gio'
+import GLib from 'gi://GLib'
+import GObject from 'gi://GObject'
+import St from 'gi://St'
+import Shell from 'gi://Shell'
+import Clutter from 'gi://Clutter'
+
+import { Extension, gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js'
+import * as Main from 'resource:///org/gnome/shell/ui/main.js'
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js'
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js'
+
+const BUS_NAME = 'io.github.renangraciano.LogiTuneLinux.Shell'
+const OBJECT_PATH = '/io/github/renangraciano/LogiTuneLinux/Focus'
+const INTERFACE_VERSION = 4
+const INTERFACE_XML = `
+<node>
+  <interface name="io.github.renangraciano.LogiTuneLinux.Focus">
+    <method name="GetFocus">
+      <arg type="s" direction="out" name="wm_class"/>
+      <arg type="s" direction="out" name="wm_class_instance"/>
+      <arg type="s" direction="out" name="title"/>
+    </method>
+    <signal name="FocusChanged">
+      <arg type="s" name="wm_class"/>
+      <arg type="s" name="wm_class_instance"/>
+      <arg type="s" name="title"/>
+    </signal>
+    <method name="ShowProfile">
+      <arg type="s" direction="in" name="name"/>
+    </method>
+    <method name="SetDevice">
+      <arg type="s" direction="in" name="name"/>
+    </method>
+    <method name="ShowChanges">
+      <arg type="as" direction="in" name="lines"/>
+    </method>
+    <property name="Version" type="u" access="read"/>
+  </interface>
+</node>`
+
+function describe(window) {
+  if (!window)
+    return ['', '', '']
+  return [
+    window.get_wm_class() ?? '',
+    window.get_wm_class_instance() ?? '',
+    window.get_title() ?? '',
+  ]
+}
+
+// Finds the window's command. pipx puts it in ~/.local/bin, which is not on
+// the shell's PATH in every distribution.
+function findGui() {
+  const inPath = GLib.find_program_in_path('logitune-gui')
+  if (inPath)
+    return inPath
+  const local = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'logitune-gui'])
+  return GLib.file_test(local, GLib.FileTest.IS_EXECUTABLE) ? local : null
+}
+
+// Only the mouse icon sits in the panel, so a long profile name does not eat
+// the top bar. Hovering it shows which profile is on and for which app; the
+// menu has one entry, which opens the window on that profile.
+//
+// By default the icon appears only while an application profile applies.
+// With "always show" it stays, and is coloured while an application profile
+// applies — the privacy-indicator style GNOME uses for a microphone in use, so
+// the colour follows the theme.
+//
+// The shell has no tooltips for panel buttons, so this draws its own, styled
+// like the labels the dash shows over app icons (dash-label).
+const ProfileIndicator = GObject.registerClass(
+class ProfileIndicator extends PanelMenu.Button {
+  _init() {
+    super._init(0.0, _('Logi Tune Linux profile'))
+    this._icon = new St.Icon({ icon_name: 'input-mouse-symbolic', style_class: 'system-status-icon' })
+    this.add_child(this._icon)
+
+    const item = new PopupMenu.PopupImageMenuItem(_('Open settings'), 'preferences-system-symbolic')
+    item.connect('activate', () => this._openWindow())
+    this.menu.addMenuItem(item)
+
+    // Two lines: the mouse, then what applies to it — the app's icon and the
+    // profile, or the desktop's icon and "Desktop" for the default settings.
+    // Spacing is set inline: St reads it from CSS, and a stylesheet with St's
+    // own "spacing" property trips web-CSS linters for no gain.
+    this._tipTitle = new St.Label({ style: 'font-weight: bold;' })
+    this._appIcon = new St.Icon({ icon_size: 24 })
+    this._tipLabel = new St.Label({ y_align: Clutter.ActorAlign.CENTER })
+    const line = new St.BoxLayout({ style: 'spacing: 8px;' })
+    line.add_child(this._appIcon)
+    line.add_child(this._tipLabel)
+    this._tooltip = new St.BoxLayout({ style_class: 'dash-label', style: 'spacing: 6px;', visible: false })
+    // St.BoxLayout took "vertical" until GNOME 48, "orientation" after.
+    if ('orientation' in this._tooltip)
+      this._tooltip.orientation = Clutter.Orientation.VERTICAL
+    else
+      this._tooltip.vertical = true
+    // What the profile changes, under the profile: smaller and dimmer, as
+    // detail rather than headline.
+    this._tipChanges = new St.Label({ style: 'font-size: 90%;', opacity: 200 })
+    this._tooltip.add_child(this._tipTitle)
+    this._tooltip.add_child(line)
+    this._tooltip.add_child(this._tipChanges)
+    Main.layoutManager.addTopChrome(this._tooltip, { affectsInputRegion: false })
+
+    this.connect('notify::hover', () => this._syncTooltip())
+    this.connect('notify::visible', () => this._syncTooltip())
+    this.menu.connect('open-state-changed', () => this._syncTooltip())
+    this.connect('destroy', () => {
+      Main.layoutManager.removeChrome(this._tooltip)
+      this._tooltip.destroy()
+    })
+
+    this._profile = ''
+  }
+
+  // name: the application profile, or '' for the default one.
+  // gicon: the icon of the app the profile is for, or null when unknown.
+  // daemonRunning: false until the daemon has said anything, and after it exits.
+  // device: the mouse's name, or '' before the daemon has told us.
+  // changes: what the profile changes from the default, one line each.
+  setProfile(name, gicon, daemonRunning, device, changes = []) {
+    this._profile = name
+    let text, icon
+    if (!daemonRunning) {
+      text = _('The Logi Tune Linux service is not running')
+      icon = new Gio.ThemedIcon({ name: 'dialog-warning-symbolic' })
+    } else if (name) {
+      text = name
+      icon = gicon ?? new Gio.ThemedIcon({ name: 'application-x-executable-symbolic' })
+    } else {
+      // The theme's own logo where it has one, a generic desktop otherwise.
+      text = _('Desktop')
+      icon = Gio.ThemedIcon.new_from_names(['start-here-symbolic', 'user-desktop-symbolic'])
+    }
+    const title = (daemonRunning && device) || 'Logi Tune Linux'
+    this._tipTitle.text = title
+    this._tipLabel.text = text
+    this._appIcon.gicon = icon
+    const details = daemonRunning && name ? changes : []
+    this._tipChanges.text = details.join('\n')
+    this._tipChanges.visible = details.length > 0
+    this.accessible_name = [`${title}: ${text}`, ...details].join(', ')
+
+    if (name)
+      this._icon.add_style_class_name('privacy-indicator')
+    else
+      this._icon.remove_style_class_name('privacy-indicator')
+    this._syncTooltip()
+  }
+
+  _syncTooltip() {
+    const show = this.hover && !this.menu.isOpen && this.visible
+    if (!show) {
+      this._tooltip.hide()
+      return
+    }
+    this._tooltip.opacity = 0
+    this._tooltip.show()
+
+    // Centred under the icon, kept on the monitor the panel is on.
+    const [x, y] = this.get_transformed_position()
+    const [w, h] = this.get_transformed_size()
+    const [, tipWidth] = this._tooltip.get_preferred_width(-1)
+    const monitor = Main.layoutManager.findMonitorForActor(this)
+    let tipX = Math.round(x + w / 2 - tipWidth / 2)
+    if (monitor)
+      tipX = Math.max(monitor.x, Math.min(tipX, monitor.x + monitor.width - tipWidth))
+    this._tooltip.set_position(tipX, Math.round(y + h + 4))
+    this._tooltip.ease({ opacity: 255, duration: 150, mode: Clutter.AnimationMode.EASE_OUT_QUAD })
+  }
+
+  _openWindow() {
+    const gui = findGui()
+    if (!gui) {
+      Main.notifyError(_('Logi Tune Linux not found'),
+        _('The logitune-gui command is not installed or not on the path.'))
+      return
+    }
+    try {
+      // A window that is already open receives --profile and switches tabs
+      // instead of a second one opening.
+      const argv = this._profile ? [gui, '--profile', this._profile] : [gui]
+      Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE)
+    } catch (e) {
+      logError(e, 'logi-tune-linux: could not start the window')
+    }
+  }
+})
+
+export default class LogiTuneExtension extends Extension {
+  enable() {
+    this.initTranslations()
+    this._settings = this.getSettings()
+    this._profile = ''
+    this._appGicon = null
+    this._device = ''
+    this._changes = []
+    this._daemonWatch = null
+    this._daemonOwner = null
+
+    this._indicator = new ProfileIndicator()
+    Main.panel.addToStatusArea(this.uuid, this._indicator)
+    this._settingsId = this._settings.connect('changed', () => this._updateIndicator())
+    this._updateIndicator()
+
+    this._focusId = global.display.connect('notify::focus-window', () => this._emitFocus())
+
+    // Exported before the name is owned, so a client that sees the name appear
+    // can call GetFocus straight away.
+    this._dbus = Gio.DBusExportedObject.wrapJSObject(INTERFACE_XML, this)
+    this._dbus.export(Gio.DBus.session, OBJECT_PATH)
+    this._nameId = Gio.bus_own_name_on_connection(
+      Gio.DBus.session, BUS_NAME, Gio.BusNameOwnerFlags.NONE, null, null)
+  }
+
+  disable() {
+    if (this._focusId) {
+      global.display.disconnect(this._focusId)
+      this._focusId = null
+    }
+    if (this._nameId) {
+      Gio.bus_unown_name(this._nameId)
+      this._nameId = null
+    }
+    if (this._dbus) {
+      try { this._dbus.unexport() } catch { /* already gone */ }
+      this._dbus = null
+    }
+    this._unwatchDaemon()
+    if (this._settingsId) {
+      this._settings.disconnect(this._settingsId)
+      this._settingsId = null
+    }
+    this._settings = null
+    this._indicator?.destroy()
+    this._indicator = null
+  }
+
+  // -- D-Bus ---------------------------------------------------------------
+
+  GetFocus() {
+    return describe(global.display.focus_window)
+  }
+
+  ShowChangesAsync([lines], invocation) {
+    this._watchDaemon(invocation.get_sender())
+    this._changes = lines
+    this._updateIndicator()
+    invocation.return_value(null)
+  }
+
+  SetDeviceAsync([name], invocation) {
+    this._watchDaemon(invocation.get_sender())
+    this._device = name
+    this._updateIndicator()
+    invocation.return_value(null)
+  }
+
+  ShowProfileAsync([name], invocation) {
+    this._watchDaemon(invocation.get_sender())
+    this._profile = name
+    // The daemon announces a profile because a matching window just came to
+    // the front, so the focused window's app is the one the profile is for.
+    const window = global.display.focus_window
+    const app = name && window ? Shell.WindowTracker.get_default().get_window_app(window) : null
+    this._appGicon = app?.get_icon() ?? null
+    this._updateIndicator()
+    invocation.return_value(null)
+  }
+
+  get Version() {
+    return INTERFACE_VERSION
+  }
+
+  _emitFocus() {
+    if (!this._dbus)
+      return
+    this._dbus.emit_signal('FocusChanged',
+      new GLib.Variant('(sss)', describe(global.display.focus_window)))
+  }
+
+  // -- indicator -------------------------------------------------------------
+
+  _updateIndicator() {
+    if (!this._indicator)
+      return
+    this._indicator.setProfile(this._profile, this._appGicon ?? null,
+      this._daemonOwner !== null, this._device, this._changes)
+    const show = this._settings.get_boolean('show-profile-indicator')
+    const always = this._settings.get_boolean('always-show-indicator')
+    this._indicator.visible = show && (always || this._profile !== '')
+  }
+
+  _watchDaemon(sender) {
+    if (!sender || sender === this._daemonOwner)
+      return
+    this._unwatchDaemon()
+    this._daemonOwner = sender
+    this._daemonWatch = Gio.bus_watch_name_on_connection(
+      Gio.DBus.session, sender, Gio.BusNameWatcherFlags.NONE, null,
+      () => {
+        // The daemon exited: nothing applies the profile any more.
+        this._unwatchDaemon()
+        this._profile = ''
+        this._appGicon = null
+        this._changes = []
+        this._updateIndicator()
+      })
+  }
+
+  _unwatchDaemon() {
+    if (this._daemonWatch) {
+      Gio.bus_unwatch_name(this._daemonWatch)
+      this._daemonWatch = null
+    }
+    this._daemonOwner = null
+  }
+}

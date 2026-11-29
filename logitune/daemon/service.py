@@ -12,6 +12,7 @@ import logging
 import select
 import signal
 import sys
+import time
 from dataclasses import dataclass
 
 from logitune import config as config_module
@@ -24,6 +25,7 @@ from logitune.hidpp.features.haptic import Waveform
 from logitune.hidpp.notifications import ThumbWheelStatus
 from logitune.config import Config, Settings
 from logitune.daemon.focus import FocusWatcher, Window
+from logitune.daemon.summary import describe_changes
 from logitune.device import LogitechDevice, close_devices, discover_devices
 from logitune.hidpp.device import HidppError, NoResponse
 from logitune.hidpp.features.scroll import WheelMode
@@ -34,6 +36,11 @@ logger = logging.getLogger(__name__)
 #: Teto de relatórios processados por acordada do ``select``. Existe para que
 #: um dispositivo com muito tráfego não impeça o laço de olhar o foco.
 _MAX_REPORTS_PER_CYCLE = 256
+
+#: Espera entre o receptor dizer que o mouse voltou e reaplicar o perfil. Logo
+#: ao reconectar o mouse ainda recusa comandos; um segundo bastou em todas as
+#: medições, e ninguém nota o atraso.
+_REAPPLY_DELAY = 1.0
 
 
 def apply_settings(device: LogitechDevice, settings: Settings) -> list[str]:
@@ -121,11 +128,15 @@ class Daemon:
         self._diverted: list[int] = []
         #: Botões que disparam no clique, sem gesto: CID para ação.
         self._actions: dict[int, ResolvedAction] = {}
+        #: Ações que duram (segurar uma tecla), pelo botão que as segura.
+        self._held: dict[int, ResolvedAction] = {}
         #: Botões com gestos: CID para gesto para ação.
         self._gestures: dict[int, dict[Gesture, ResolvedAction]] = {}
         #: O que a roda do polegar faz no perfil ativo.
         self._wheel = None
         self._wheel_diverted = False
+        #: Quando reaplicar o perfil depois de o mouse reconectar.
+        self._reapply_at: float | None = None
         self._switcher = AppSwitcher(idle_ms=config.switcher_idle_ms)
         #: Junta as unidades de giro em detents; a proporção sai do
         #: próprio dispositivo em _setup_wheel.
@@ -235,6 +246,9 @@ class Daemon:
 
     def _setup_actions(self, settings: Settings) -> None:
         """Desvia os botões que têm ação e libera os que não têm mais."""
+        # Trocar de perfil com o botão ainda em baixo deixaria a tecla presa:
+        # o "soltou" chegaria para o vínculo novo, não para o que a segurou.
+        self._release_held()
         if self.device.controls is None:
             return
 
@@ -361,11 +375,61 @@ class Daemon:
         for _ in range(min(abs(detents), 8)):
             self._run(acao)
 
+    # -- reconexão -----------------------------------------------------
+
+    def _on_connection(self, conexao) -> None:
+        """O receptor avisou que o mouse caiu ou voltou.
+
+        Ao voltar — ligado de novo, acordado de uma noite de sono, de volta de
+        outro computador — o mouse esqueceu DPI, roda do polegar e botões
+        desviados. O perfil é reaplicado um instante depois, quando ele já
+        aceita comandos.
+        """
+        if not conexao.linked:
+            logger.info("o mouse desconectou")
+            self._reapply_at = None
+            # Nenhum "soltou" vai chegar de um mouse desligado: nem para uma
+            # tecla segura por um botão, nem para o Alt do alternador.
+            self._release_held()
+            self._switcher.cancel()
+            self._recognizer.reset()
+            return
+        logger.info("o mouse reconectou; reaplicando o perfil")
+        self._reapply_at = time.monotonic() + _REAPPLY_DELAY
+
+    def _reapply(self) -> None:
+        """Aplica o perfil de novo, como se fosse a primeira vez."""
+        # O mouse esqueceu os desvios: a nossa lista diria que já estão feitos
+        # e nada seria refeito. O mesmo para o nome do perfil, que faria o
+        # _apply_for_window achar que não há nada a mudar.
+        self._diverted.clear()
+        self._wheel_diverted = False
+        self.state.profile_name = ""
+        self._apply_for_window(self.focus.current())
+
+    def _release_held(self) -> None:
+        """Solta tudo o que algum botão estava segurando."""
+        # _release tira o botão de _held, então não dá para iterar sobre ele.
+        while self._held:
+            self._release(next(iter(self._held)))
+
+    def _release(self, cid: int) -> None:
+        action = self._held.pop(cid, None)
+        if action is None:
+            return
+        try:
+            action.release(self.device, power=self._power)
+        except ActionError as exc:
+            logger.error("não consegui soltar %s: %s", action.spec.id, exc)
+        except Exception:  # noqa: BLE001 - como em _run
+            logger.exception("erro inesperado ao soltar %s", action.spec.id)
+
     def restore(self) -> None:
         """Devolve os botões desviados ao comportamento normal.
 
         Sem isso, um botão desviado continuaria mudo depois que o daemon saísse.
         """
+        self._release_held()
         if self.device.controls is None:
             return
         for cid in self._diverted:
@@ -402,6 +466,16 @@ class Daemon:
         self._setup_actions(settings)
         self.state.profile_name = name
         self.state.window = window
+        # O painel do GNOME só mostra perfis de aplicação; o padrão não é
+        # novidade. Pergunta ao config em vez de comparar com o nome, que um
+        # perfil poderia repetir.
+        perfil = self.config.profile_for(window_class, window_title)
+        # As mudanças vão antes do nome, para o tooltip nunca juntar o perfil
+        # novo com a lista do anterior.
+        self.focus.publish_changes(
+            describe_changes(self.config.default, perfil.settings) if perfil else []
+        )
+        self.focus.publish_profile(name if perfil is not None else "")
 
     def _haptic_feedback(self, kind: Feedback, gesture: Gesture) -> None:
         """Vibra para confirmar um gesto.
@@ -436,16 +510,30 @@ class Daemon:
     def _fire(self, cid: int, action: ResolvedAction) -> None:
         """Executa a ação de um botão de clique."""
         logger.info("botão 0x%04X → %s", cid, action.label)
-        self._run(action)
+        self._run(action, held_by=cid)
 
-    def _run(self, action: ResolvedAction) -> None:
-        """Executa uma ação sem deixar que ela derrube o daemon."""
+    def _run(self, action: ResolvedAction, held_by: int | None = None) -> None:
+        """Executa uma ação sem deixar que ela derrube o daemon.
+
+        Uma ação que dura fica segura pelo botão ``held_by`` até ele ser solto.
+        Sem botão para esperar — um gesto, um giro da roda — ela é solta na
+        hora, e segurar vira um toque.
+        """
         try:
             action.run(self.device, power=self._power)
         except ActionError as exc:
             logger.error("a ação %s falhou: %s", action.spec.id, exc)
+            return
         except Exception:  # noqa: BLE001 - um backend novo não pode matar o laço
             logger.exception("erro inesperado na ação %s", action.spec.id)
+            return
+        if not action.holds:
+            return
+        chave = held_by if held_by is not None else -1
+        self._release(chave)  # um botão não segura duas vezes
+        self._held[chave] = action
+        if held_by is None:
+            self._release(chave)
 
     def _handle_device_event(self) -> None:
         """Processa tudo que o dispositivo enfileirou desde a última acordada.
@@ -460,6 +548,11 @@ class Daemon:
             notification = self.listener.poll(timeout=0)
             if notification is None:
                 return
+
+            conexao = self.listener.as_connection_event(notification)
+            if conexao is not None:
+                self._on_connection(conexao)
+                continue
 
             giro = self.listener.as_thumbwheel_event(notification)
             if giro is not None:
@@ -489,6 +582,7 @@ class Daemon:
             for cid in event.just_released:
                 if cid in self._gestures:
                     self._dispatch_gestures(self._recognizer.release(cid))
+                self._release(cid)
 
         logger.debug("limite de relatórios por ciclo atingido")
 
@@ -496,6 +590,7 @@ class Daemon:
 
     def run(self) -> int:
         has_focus = self.focus.open()
+        self.focus.publish_device(self.device.name)
         if has_focus:
             self._apply_for_window(self.focus.current())
         else:
@@ -534,6 +629,9 @@ class Daemon:
                     for p in (
                         self._recognizer.next_deadline(),
                         self._switcher.next_deadline(),
+                        None
+                        if self._reapply_at is None
+                        else max(0.0, self._reapply_at - time.monotonic()),
                     )
                     if p is not None
                 ]
@@ -553,12 +651,22 @@ class Daemon:
                 # Confirma a escolha do alternador quando a roda para.
                 self._switcher.tick()
 
-                if focus_fd is not None and focus_fd in ready:
-                    if self.focus.drain_events():
-                        self._apply_for_window(self.focus.current())
+                # Um mouse que caiu no meio de uma conversa responde com erro.
+                # Isso é passageiro e não pode derrubar o daemon — antes
+                # derrubava, e só o reinício pelo systemd salvava o perfil.
+                try:
+                    if self._reapply_at is not None and time.monotonic() >= self._reapply_at:
+                        self._reapply_at = None
+                        self._reapply()
 
-                if device_fd in ready:
-                    self._handle_device_event()
+                    if focus_fd is not None and focus_fd in ready:
+                        if self.focus.drain_events():
+                            self._apply_for_window(self.focus.current())
+
+                    if device_fd in ready:
+                        self._handle_device_event()
+                except (HidppError, NoResponse) as exc:
+                    logger.warning("o mouse não respondeu: %s", exc)
         finally:
             self.restore()
             self.focus.close()

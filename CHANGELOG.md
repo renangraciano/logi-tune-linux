@@ -10,6 +10,51 @@ changes; they are always called out under **Changed** with a migration note.
 
 ## [Unreleased]
 
+### Added
+
+- **Always show the top bar icon** (optional, in the extension's settings).
+  It is then coloured while an application profile applies, like GNOME's
+  microphone indicator. The tooltip names the mouse, then the app and profile
+  that apply, *Desktop* for the default settings, or that the service is not
+  running. Under an application profile it lists what the profile changes
+  from the default.
+- **Hold a key** (`key.hold`): a key or combination stays down for as long as
+  the mouse button does, for games that want Alt or Shift held. It is let go
+  when the button comes up, the profile changes or the daemon stops.
+- **Shortcuts are recorded, not typed.** The window records the key or
+  combination you press, so names, layouts and stray quotes no longer get in
+  the way. Enter in a parameter field now assigns, as the button does.
+- **One-command install** for Ubuntu and Debian:
+  `bash <(curl -fsSL …/install.sh)` clones the repository, builds the `.deb`,
+  installs it with apt, starts the service and enables the GNOME extension.
+  Re-running it updates; `--uninstall` removes it.
+- **German translation** (`po/de.po`). Used automatically in a German
+  session, or with `LOGITUNE_LANG=de`.
+- **Per-application profiles on Wayland (GNOME).** A small GNOME Shell
+  extension (`packaging/gnome-shell/`) reports the focused window to the
+  daemon over D-Bus, since Wayland hides it from ordinary programs. The `.deb`
+  ships it; `scripts/install-gnome-extension.sh` installs it from source.
+  `logitune doctor` checks whether it is running, and no longer asks for
+  python-xlib on Wayland, where it is of no use.
+- **The active profile in the GNOME top bar.** While an application profile
+  overrides the defaults, the extension shows a mouse icon. Hovering it shows
+  the profile and its app's icon; its menu opens the profile in the window
+  (`logitune-gui --profile NAME`). It
+  can be switched off in the extension's settings, which are
+  translated along with the rest of the program.
+
+### Fixed
+
+- **Settings come back after the mouse reconnects.** Waking from sleep,
+  switching back from another computer or being switched off and on makes the
+  mouse forget its DPI, thumb wheel setting and diverted buttons. The daemon
+  now notices the receiver's connection notice and reapplies the profile.
+  Switching the mouse off used to crash the daemon, which only systemd's
+  restart hid.
+- The description of the keyboard shortcut action was not translatable.
+- The test suite no longer depends on the session language: it failed on a
+  German or Portuguese machine with the catalogues compiled.
+
 ## [0.2.0] - 2026-09-02
 
 The release where the mouse becomes configurable without a text editor. 0.1.0

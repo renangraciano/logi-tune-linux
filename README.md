@@ -44,7 +44,8 @@ logiops, no root.
 
 Every item below was verified against real hardware: an MX Master 4
 (WPID `B042`, firmware `RBM 27.03.B0019`) on a Bolt receiver, Ubuntu 24.04.4,
-GNOME 46, X11.
+GNOME 46, X11. Per-application profiles were also verified on GNOME 46 under
+Wayland (Ubuntu 24.04.5), through the bundled shell extension.
 
 | | Capability | HID++ |
 | --- | --- | --- |
@@ -57,7 +58,7 @@ GNOME 46, X11.
 | ✅ | Easy-Switch between three hosts | `0x1814` `0x1815` |
 | ✅ | **Haptic feedback — 15 waveforms** | `0x19B0` |
 | ✅ | **Thumb wheel bound to any action, or the app switcher** | `0x2150` |
-| ✅ | Per-application profiles, pointer and scrolling included (X11) | — |
+| ✅ | Per-application profiles, pointer and scrolling included (X11, and Wayland on GNOME) | — |
 | ✅ | **53 actions to bind buttons to** | — |
 | ✅ | Gestures on a held button (opt-in) | `0x1B04` |
 | ✅ | Silence the haptic motor on low battery | `0x1004` |
@@ -94,6 +95,63 @@ measured rather than guessed; see [Gestures](#gestures-optional).
 
 ## Install
 
+### Quick install (Ubuntu, Debian and derivatives)
+
+One command installs everything, and running it again updates:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/db0x/logi-tune-linux/main/install.sh)
+```
+
+> **No curl?** Ubuntu 24.04 and later no longer ship it: `sudo apt install curl`.
+
+The script checks for the tools it needs to build the package (git, gettext,
+`glib-compile-schemas`, python3-venv) and offers to install the missing ones.
+It clones the repository to `~/.local/share/logi-tune-linux`, builds a `.deb`
+from it and installs that with apt, which brings the program's own
+dependencies, the udev rule, the service unit, the menu entry and the GNOME
+Shell extension. Then it starts the service and, on GNOME, enables the
+extension. It offers to remove an earlier pipx install, which would otherwise
+keep running instead of the package. The build output goes to
+`~/.cache/logi-tune-linux-install.log`.
+
+After the first install, two things are left that no script can do for you:
+unplug the receiver and plug it back in, so the udev rule applies, and log
+out and back in, for `/dev/uinput` access and the GNOME extension. Then:
+
+```bash
+logitune doctor
+```
+
+**Other users on the same computer.** The package is installed system-wide:
+the commands, the udev rule, the service unit, the menu entry and the GNOME
+extension are there for every account, and the udev rule gives the mouse to
+whoever is logged in at the computer. What the script sets up only for the
+account that ran it is the service, the extension being switched on, and the
+source in `~/.local/share`. Another user does not run the script again; they
+only switch on their own service and, on GNOME, the extension, then log out
+and back in once:
+
+```bash
+systemctl --user enable --now logitune-daemon
+gnome-extensions enable logi-tune-linux@renangraciano.github.io
+```
+
+Each account keeps its own profiles in `~/.config/logitune`. Updates go
+through the account that installed it, by running the script again.
+
+To remove it, with a question before deleting the source or your settings:
+
+```bash
+~/.local/share/logi-tune-linux/install.sh --uninstall
+```
+
+To try a branch instead of `main`, set `LOGITUNE_REF`:
+
+```bash
+LOGITUNE_REF=some-branch bash <(curl -fsSL https://raw.githubusercontent.com/db0x/logi-tune-linux/main/install.sh)
+```
+
 ### From the .deb (Ubuntu, Debian and derivatives)
 
 Download the package from the
@@ -121,13 +179,18 @@ pipx uninstall logi-tune-linux
 ```
 
 The package brings the udev rule, the menu entry and the service unit with it.
-Two steps are left, and neither can be done for you:
+Two steps are left, and neither can be done for you — three on GNOME with
+Wayland:
 
 ```bash
 # 1. Replug the receiver so the rule applies, then log out and back in so the
 #    /dev/uinput access is granted to your session.
 # 2. Start the service that applies actions and profiles.
 systemctl --user enable --now logitune-daemon
+# 3. GNOME on Wayland only: switch on the extension that reports the focused
+#    window, for per-application profiles. The log-out in step 1 is what lets
+#    the shell find it.
+gnome-extensions enable logi-tune-linux@renangraciano.github.io
 
 logitune doctor    # checks every step and names whatever is missing
 ```
@@ -156,6 +219,10 @@ sudo scripts/install-udev.sh
 # PyGObject that the GTK interface needs, which apt installed system-wide.
 pipx install --system-site-packages .
 
+# GNOME on Wayland: the shell extension behind per-application profiles.
+# Log out and back in once afterwards, so the shell finds it.
+scripts/install-gnome-extension.sh
+
 # Add it to the application menu. pipx installs the commands but not a
 # desktop entry, so without this the app never shows up in your launcher.
 scripts/install-desktop.sh
@@ -179,6 +246,9 @@ for whatever is missing.
 > new shell.
 
 ### Updating
+
+With the quick install, run the same command again: it pulls the latest
+source, rebuilds the package and restarts the service.
 
 From the .deb, download the newer package and install it the same way — apt
 replaces the installed version:
@@ -331,6 +401,109 @@ logitune-daemon --write-example   # creates ~/.config/logitune/config.json
 `buttons` remaps a control in firmware. `bindings` diverts a button so the daemon
 runs an action instead; diverted buttons are restored when the daemon exits.
 
+#### On Wayland (GNOME)
+
+On X11 the daemon reads the focused window itself. Wayland hides other
+applications' windows from ordinary programs on purpose, and GNOME closed its
+own D-Bus routes to that information in GNOME 41. Only code running inside
+the shell can still see it. So the project ships a small GNOME Shell
+extension, `packaging/gnome-shell/`, that does one thing: whenever the focus
+changes, it sends the window's class and title to the daemon over the session
+bus.
+
+```
+GNOME Shell (focus changes) → extension → D-Bus signal → logitune-daemon → profile
+```
+
+Setting it up takes one command and one log-out, because GNOME on Wayland
+only discovers a new extension at login:
+
+```bash
+# The .deb already installed the extension; from source, install it first
+# with scripts/install-gnome-extension.sh.
+gnome-extensions enable logi-tune-linux@renangraciano.github.io
+# log out and back in, then:
+logitune doctor          # ✓ GNOME Shell extension   active (per-application profiles)
+```
+
+The daemon notices the extension whenever it appears or goes away, so it does
+not matter which one starts first. Without the extension it falls back to the
+default profile and says so in the journal.
+
+**The top bar shows which profile is on.** While an application profile
+overrides the defaults, a mouse icon appears in the top bar; with the default
+profile, nothing does. Hovering the icon shows the profile's name with the
+icon of the app it is for, and its menu's one entry, *Open settings*, opens
+the Logi Tune Linux window on that profile (`logitune-gui --profile NAME` does
+the same from a terminal; an open window switches tabs instead of a second one
+starting). The daemon tells the extension
+whenever the profile changes, and the indicator disappears if the daemon
+stops, so it never claims a profile nothing applies. To hide it, switch off
+*Show the active profile* in the extension's settings (Extensions app, or
+`gnome-extensions prefs logi-tune-linux@renangraciano.github.io`).
+
+With *Always show the icon* switched on there, the icon stays in the top bar
+with the default profile too, and is coloured while an application profile
+applies — the same colour GNOME gives the microphone indicator, taken from
+the theme.
+
+The tooltip names the mouse on its first line and what applies to it on the
+second: the app's icon and the profile while an application profile applies,
+the desktop's icon and *Desktop* with the default settings, or a warning
+that the service is not running, rather than naming a profile nothing
+applies. Under an application profile it also lists what that profile
+changes from the default — "Back → Hold a key: Alt", "Pointer speed (DPI):
+3200 → 1600" — comparing the settings that actually apply, so a profile that
+repeats a default value adds no line.
+
+**Class names look different under Wayland.** A native Wayland app reports
+its application ID, an X11 app running through XWayland its `WM_CLASS`
+instance. A `wm_class` entry matches when it appears anywhere in that name,
+ignoring case, so `code` covers both `code` and `com.microsoft.VSCode`. Some
+names seen on GNOME 46:
+
+| Application | Reported class |
+| --- | --- |
+| VS Code (`.deb`, running natively on Wayland) | `com.microsoft.VSCode` |
+| GNOME Terminal | `gnome-terminal-server` |
+| logi-tune-linux itself | `io.github.renangraciano.LogiTuneLinux` |
+| Diablo: Hellfire | `vDiablo` |
+
+To see what an app reports, run this, then switch to the app within three
+seconds:
+
+```bash
+sleep 3; gdbus call --session \
+  --dest io.github.renangraciano.LogiTuneLinux.Shell \
+  --object-path /io/github/renangraciano/LogiTuneLinux/Focus \
+  --method io.github.renangraciano.LogiTuneLinux.Focus.GetFocus
+# ('gnome-terminal-server', 'gnome-terminal-server', 'user@host: ~')
+#   class                    instance                 title
+```
+
+Profiles created with the **+** button use the name from the app's `.desktop`
+file, which usually matches. If a profile never switches on, compare the two
+and put the reported name into `wm_class`.
+
+Button actions work inside Wayland apps and games as well: key presses are
+synthesised through `/dev/uinput`, below the compositor, so a button bound to
+`key.shortcut` with `"keys": "1"` presses 1 in a game exactly like the
+keyboard would. For a key the game wants held, such as the Alt that shows
+items on the ground, use `key.hold`: the key stays down for as long as the
+mouse button does.
+
+What the extension does not do:
+
+- **It does not report title changes within one window.** Switching browser
+  tabs changes the title but not the focus, so a profile that matches on
+  `title` applies at the next focus change. X11 behaves the same way.
+- **It does not log or store anything.** The class and title travel over the
+  session bus, where any program in your session could read them. That is no
+  more than X11 hands to every client. The daemon never writes titles to the
+  journal.
+- **It only works on GNOME.** KDE, Sway and other compositors need their own
+  way to report the focused window; until then, profiles stay off there.
+
 ### Button actions
 
 `logitune actions` lists everything a button can do, grouped the way Logi
@@ -341,6 +514,7 @@ and why. Bind by id, and pass parameters when an action needs them:
 "bindings": {
   "0x0053": "browser.back",
   "0x0056": { "action": "key.shortcut", "keys": "ctrl+shift+t" },
+  "0x0052": { "action": "key.hold", "keys": "alt" },
   "0x00C4": { "action": "app.launch", "app": "org.gnome.Calculator.desktop" }
 }
 ```
@@ -349,6 +523,19 @@ The app writes the desktop id for you — the parameter opens the list of
 installed applications rather than asking you to know one. Written by hand it
 also accepts the command name (`gnome-calculator`) or the visible name
 (`Calculator`).
+
+Keys work the same way: in the app you press **Record** and then the key or
+combination, instead of typing its name. Pressing Alt alone and letting go
+records `alt`; Esc on its own cancels. What is recorded is the physical key,
+which is also what the daemon sends, so the keyboard layout does not matter.
+While recording, the window asks GNOME to hold back its own shortcuts so that
+Super combinations can be recorded too; GNOME asks for permission the first
+time.
+
+There are two key actions. `key.shortcut` presses the key or combination once
+when the button is clicked. `key.hold` holds it down for as long as the button
+is: a game's Alt, a held Shift. A held key is let go when the button comes up,
+when the profile changes and when the daemon stops, so it cannot get stuck.
 
 Each action runs through whichever backend fits it, and the difference matters:
 
@@ -549,8 +736,8 @@ roughly in the order they matter.
   scrolling — the riskiest item here; diverting the wheel can leave a mouse
   that does not scroll
 - [#15](https://github.com/renangraciano/logi-tune-linux/issues/15) Actions Ring
-  radial menu via a GNOME Shell extension, which also solves per-application
-  profiles on Wayland
+  radial menu via a GNOME Shell extension. Per-application profiles on Wayland
+  already have one; the menu can live in the same extension
 - [#16](https://github.com/renangraciano/logi-tune-linux/issues/16) Decode
   haptic intensity and the unknown `0x19C0` — it may not be exposed at all
 - [#17](https://github.com/renangraciano/logi-tune-linux/issues/17) Test on mice
@@ -566,9 +753,10 @@ hardware to get started.
 
 ## Known limitations
 
-- **Wayland**: the protocol does not let an ordinary application know which
-  window has focus, so per-application profiles are disabled there. Everything
-  else works. The daemon says so on startup.
+- **Wayland outside GNOME**: the protocol does not let an ordinary application
+  know which window has focus, so per-application profiles are disabled on
+  KDE, Sway and the rest. Everything else works. The daemon says so on startup.
+  On GNOME the bundled shell extension fills the gap.
 - **Running alongside Solaar** works, but both write to the same device and can
   undo each other. Use one at a time.
 - **Some settings live in the mouse, not on your computer.** A diverted
@@ -586,10 +774,10 @@ hardware to get started.
 
 ## Translating
 
-The source language is English; everything else is a `gettext` catalogue,
-Brazilian Portuguese included — it was the original, and became a translation
-so that arriving through the README does not mean meeting a language you may
-not read.
+The source language is English; everything else is a `gettext` catalogue —
+currently Brazilian Portuguese and German. Portuguese was the original, and
+became a translation so that arriving through the README does not mean meeting
+a language you may not read.
 
 ```bash
 sudo apt install gettext
